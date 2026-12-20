@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Timestamp Camera - Check a photo</title>
+<style>
+:root{--bg:#0e1a2e;--card:#16263f;--line:#2a4066;--text:#f1f5fb;--muted:#a3b6d3;--ok:#2ee070;--warn:#f5b73b;--bad:#ff6b6b;color-scheme:dark}
+@media (prefers-color-scheme:light){:root{--bg:#eef3fa;--card:#fff;--line:#cdd9ea;--text:#0f2038;--muted:#51658a;--ok:#118a40;--warn:#a86a00;--bad:#c62828;color-scheme:light}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:640px;margin:0 auto;padding:24px 16px 60px}
+h1{font-size:26px;margin:0 0 4px}
+.sub{color:var(--muted);margin:0 0 20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin:14px 0}
+#drop{border:2px dashed var(--line);border-radius:16px;padding:28px 16px;text-align:center;cursor:pointer;color:var(--muted)}
+#drop.over{border-color:var(--ok);color:var(--text)}
+#drop b{color:var(--text);display:block;font-size:18px;margin-bottom:4px}
+.verdict{font-size:22px;font-weight:700;margin:0 0 6px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+dl{margin:10px 0 0;display:grid;grid-template-columns:auto 1fr;gap:6px 14px}
+dt{color:var(--muted)}dd{margin:0;word-break:break-word}
+a{color:inherit}
+.small{color:var(--muted);font-size:14px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <h1>Check a photo</h1>
+  <p class="sub">Timestamp Camera photos carry a signed proof of when and where they were taken. Everything is checked in your own browser. Nothing is uploaded.</p>
+
+  <div id="result" class="card" hidden></div>
+
+  <div id="drop" tabindex="0" role="button">
+    <b>Drop the photo here, or tap to choose it</b>
+    The page finds the QR code in the photo, checks it, and also checks that the picture is the one that was signed.
+  </div>
+  <input id="file" type="file" accept="image/*" hidden>
+
+  <div class="card small">
+    <b>What this proves</b><br>
+    The date, time and place were signed by a registered phone at the moment of the photo. When the time comes from GPS satellites, changing the phone's clock does not change it.
+    It also compares the picture with what was signed, so a real QR code pasted onto a different photo is caught. Small edits to a photo can still pass.
+  </div>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js"></script>
+<script type="module">
+import { b64urlToBytes, checkProof, pictureHash, hamming, pictureVerdict } from "./verify.js";
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+let keys = [];
+const keysReady = fetch("keys.json", { cache: "no-store" }).then((r) => r.json()).then((j) => { keys = j.keys || []; }).catch(() => {});
+
+function fmtTime(sec) {
+  const d = new Date(sec * 1000);
+  const utc = d.toISOString().replace("T", " ").replace(".000Z", " UTC");
+  return `${esc(utc)}<br><span class="small">${esc(d.toLocaleString())} in your time zone</span>`;
+}
+
+async function show(proofBytes, pic) {
+  await keysReady;
+  const box = $("result");
+  box.hidden = false;
+  let r;
+  try { r = await checkProof(proofBytes, keys); }
+  catch (e) { box.innerHTML = `<p class="verdict bad">Not a valid proof</p><p class="small">${esc(e.message)}</p>`; return; }
+  const p = r.proof;
+  let head, cls, note = "";
+  if (r.status === "genuine") { head = "Genuine proof"; cls = "ok"; note = `Signed by: ${esc(r.keyName)}`; }
+  else if (r.status === "unknown-key") { head = "Cannot be checked"; cls = "warn"; note = "This photo was signed by a phone that is not on the registered list, so the proof cannot be trusted."; }
+  else { head = "Does not match"; cls = "bad"; note = "The signature does not fit the date, time and place. The proof was changed or is fake."; }
+  const rows = [];
+  rows.push(["Taken", fmtTime(p.timeSec)]);
+  rows.push(["Time source", p.gpsTime ? "GPS satellites" : "Phone clock (not independently verified)"]);
+  rows.push(["Place", p.lat === null ? "No GPS position" : `${p.lat.toFixed(6)}, ${p.lon.toFixed(6)}<br><a href="https://www.google.com/maps?q=${p.lat},${p.lon}" target="_blank" rel="noopener">Open in maps</a>`]);
+  let picLine;
+  if (pic) {
+    const d = hamming(pic, p.picture), v = pictureVerdict(d);
+    picLine = v === "match" ? `<span class="ok">Matches the signed picture</span>`
+      : v === "unsure" ? `<span class="warn">Looks different in places. It may have been edited.</span>`
+      : `<span class="bad">Different picture. This is not the photo that was signed.</span>`;
+    picLine += ` <span class="small">(${d} of 64 differences)</span>`;
+  } else picLine = `<span class="small">Not checked yet. Drop the photo below to check the picture too.</span>`;
+  rows.push(["Picture", picLine]);
+  box.innerHTML = `<p class="verdict ${cls}">${head}</p><p class="small">${note}</p><dl>${rows.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join("")}</dl>`;
+}
+
+function proofFromUrl(text) {
+  const i = text.indexOf("#");
+  if (i < 0) return null;
+  try { return b64urlToBytes(text.slice(i + 1)); } catch { return null; }
+}
+
+async function handleFile(file) {
+  const bmp = await createImageBitmap(file);
+  // find the QR code (scaled down if the photo is huge)
+  const scale = Math.min(1, 2600 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  let code = window.jsQR(g.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
+  if (!code && scale < 1) {
+    c.width = bmp.width; c.height = bmp.height;
+    g.drawImage(bmp, 0, 0);
+    code = window.jsQR(g.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
+  }
+  // the picture fingerprint
+  const f = document.createElement("canvas");
+  f.width = 576; f.height = 512;
+  const fg = f.getContext("2d", { willReadFrequently: true });
+  fg.imageSmoothingQuality = "high";
+  fg.drawImage(bmp, 0, 0, 576, 512);
+  const pic = pictureHash(fg.getImageData(0, 0, 576, 512).data);
+  const bytes = (code && proofFromUrl(code.data)) || proofFromUrl(location.href);
+  if (!bytes) {
+    $("result").hidden = false;
+    $("result").innerHTML = `<p class="verdict bad">No proof found</p><p class="small">There is no readable QR code in this photo. Photos without a valid code cannot be checked. Try the original file, not a screenshot or a shrunken copy.</p>`;
+    return;
+  }
+  await show(bytes, pic);
+}
+
+const drop = $("drop"), file = $("file");
+drop.addEventListener("click", () => file.click());
+drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") file.click(); });
+file.addEventListener("change", () => file.files[0] && handleFile(file.files[0]));
+for (const ev of ["dragenter", "dragover"]) drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); });
+for (const ev of ["dragleave", "drop"]) drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); });
+drop.addEventListener("drop", (e) => { const f = e.dataTransfer.files[0]; if (f) handleFile(f); });
+
+// opened by scanning the QR code: the proof is in the address
+const first = proofFromUrl(location.href);
+if (first) show(first, null);
+</script>
+</body>
+</html>
